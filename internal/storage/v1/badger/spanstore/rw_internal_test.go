@@ -234,3 +234,30 @@ func TestOldReads(t *testing.T) {
 		assert.Equal(t, uint64(nuTid.Unix()), cache.operations["service1"]["operation1"])
 	})
 }
+
+func TestPreloadOperationsOverlappingServiceNames(t *testing.T) {
+	t.Parallel()
+	runWithBadger(t, func(store *badger.DB, t *testing.T) {
+		writer := NewSpanWriter(store, NewCacheStore(store, time.Hour), time.Hour)
+		for i, service := range []string{"ueau", "ueauthentication"} {
+			require.NoError(t, writer.WriteSpan(context.Background(), &model.Span{
+				TraceID:       model.NewTraceID(0, uint64(i+1)),
+				SpanID:        model.NewSpanID(uint64(i + 1)),
+				OperationName: "op-" + service,
+				StartTime:     time.Now(),
+				Process:       model.NewProcess(service, nil),
+			}))
+		}
+
+		// A new cache filled from the store is what a restart does.
+		cache := NewCacheStore(store, time.Hour)
+		_ = NewTraceReader(store, cache, true)
+
+		for _, service := range []string{"ueau", "ueauthentication"} {
+			operations, err := cache.GetOperations(service)
+			require.NoError(t, err)
+			require.Len(t, operations, 1)
+			assert.Equal(t, "op-"+service, operations[0].Name)
+		}
+	})
+}

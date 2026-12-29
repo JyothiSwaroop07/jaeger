@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/dgraph-io/badger/v4"
 	"golang.org/x/exp/maps"
@@ -84,7 +85,7 @@ func NewTraceReader(db *badger.DB, c *CacheStore, prefillCache bool) *TraceReade
 	if prefillCache {
 		services := reader.preloadServices()
 		for _, service := range services {
-			reader.preloadOperations(service)
+			reader.preloadOperations(service, services)
 		}
 	}
 	return reader
@@ -642,7 +643,13 @@ func (r *TraceReader) preloadServices() []string {
 }
 
 // preloadOperations extract all operations for a specified service
-func (r *TraceReader) preloadOperations(service string) {
+func (r *TraceReader) preloadOperations(service string, allServices []string) {
+	// Operation keys hold <service><operation> with no separator, so a prefix scan for
+	// one service also finds the keys of any service whose name overlaps with it.
+	overlaps := slices.ContainsFunc(allServices, func(other string) bool {
+		return other != service && (strings.HasPrefix(other, service) || strings.HasPrefix(service, other))
+	})
+
 	r.store.View(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		it := txn.NewIterator(opts)
@@ -654,11 +661,36 @@ func (r *TraceReader) preloadOperations(service string) {
 
 		// Seek all the services first
 		for it.Seek(serviceKey); it.ValidForPrefix(serviceKey); it.Next() {
-			timestampStartIndex := len(it.Item().Key()) - (sizeOfTraceID + 8) // 8 = sizeof(uint64)
-			operationName := string(it.Item().Key()[len(serviceKey):timestampStartIndex])
+			key := it.Item().Key()
+			timestampStartIndex := len(key) - (sizeOfTraceID + 8) // 8 = sizeof(uint64)
+			if overlaps {
+				found, err := hasServiceKey(txn, service, key[timestampStartIndex:])
+				if err != nil {
+					return err
+				}
+				if !found {
+					continue
+				}
+			}
+			operationName := string(key[len(serviceKey):timestampStartIndex])
 			keyTTL := it.Item().ExpiresAt()
 			r.cache.AddOperation(service, operationName, keyTTL)
 		}
 		return nil
 	})
+}
+
+// hasServiceKey reports whether the service index has an entry for the service with the
+// given <startTime><traceId> suffix. WriteSpan stores that entry together with the
+// operation entry, so it tells which service an operation key belongs to.
+func hasServiceKey(txn *badger.Txn, service string, suffix []byte) (bool, error) {
+	key := make([]byte, 0, 1+len(service)+len(suffix))
+	key = append(key, serviceNameIndexKey)
+	key = append(key, service...)
+	key = append(key, suffix...)
+	_, err := txn.Get(key)
+	if errors.Is(err, badger.ErrKeyNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
